@@ -1,0 +1,642 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Munin: graph selected fields</title>
+<link rel="icon" href="favicon.ico">
+<style>
+/* Same typeface and link colour as Munin's pages and graphs */
+:root {
+	--ink: #333;
+	--quiet: #666;
+	--line: #d5d5d5;
+	--graph: #f0f0f0;	/* Background of the graph images */
+	--link: #486aaf;
+	--error: #af1a00;
+}
+* { box-sizing: border-box; }
+body {
+	margin: 0;
+	padding: 20px 24px 48px;
+	background: #fdfdfd;
+	color: var(--ink);
+	font: 13px/1.5 "Vera Sans", "DejaVu Sans", Verdana, Arial, sans-serif;
+}
+[hidden] { display: none !important; }
+a { color: var(--link); }
+h1 { margin: 0; font-size: 20px; font-weight: normal; line-height: 1.3; }
+h2 { margin: 28px 0 6px; font-size: 14px; }
+p { margin: 0; }
+input, select, button { font: inherit; color: inherit; }
+input:not([type=checkbox]), select, button {
+	height: 30px;
+	padding: 0 8px;
+	border: 1px solid #aaa;
+	border-radius: 2px;
+	background: #fff;
+}
+button { padding: 0 12px; background: var(--graph); cursor: pointer; }
+button:hover { background: #e4e4e4; }
+button[aria-pressed=true] { background: var(--link); border-color: var(--link); color: #fff; }
+:focus-visible { outline: 2px solid var(--link); outline-offset: 2px; }
+
+.row { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
+.row label { display: flex; align-items: center; gap: 6px; }
+.quiet { color: var(--quiet); }
+
+#open { margin-bottom: 24px; padding-bottom: 16px; border-bottom: 1px solid var(--line); }
+#open label { flex: 1 1 320px; max-width: 760px; }
+#path { flex: 1; min-width: 0; }
+
+#ranges { margin: 16px 0 12px; }
+#ranges .group { display: flex; }
+#ranges .group button { border-radius: 0; margin-left: -1px; }
+#ranges .group button:first-child { border-radius: 2px 0 0 2px; margin-left: 0; }
+#ranges .group button:last-child { border-radius: 0 2px 2px 0; }
+
+#stage { position: relative; display: inline-block; max-width: 100%; vertical-align: top; background: var(--graph); }
+#graph { display: block; max-width: 100%; height: auto; user-select: none; -webkit-user-drag: none; touch-action: pan-y; cursor: crosshair; }
+#stage.loading #graph { opacity: .5; }
+#band { position: absolute; background: rgba(72, 106, 175, .25); border: solid var(--link); border-width: 0 1px; pointer-events: none; }
+
+#message { margin: 8px 0; min-height: 20px; color: var(--quiet); }
+#message.error { color: var(--error); }
+
+.scroll { overflow-x: auto; }
+#fields { border-collapse: collapse; }
+#fields th, #fields td { padding: 5px 20px 5px 0; border-bottom: 1px solid var(--line); text-align: left; vertical-align: top; }
+#fields th { color: var(--quiet); font-weight: normal; }
+#fields label { display: flex; gap: 8px; cursor: pointer; }
+#fields input { width: 15px; height: 15px; margin: 2px 0 0; accent-color: var(--link); }
+#fields button { height: 22px; padding: 0 8px; white-space: nowrap; }
+#fields .value { padding-right: 16px; text-align: right; white-space: nowrap; font-variant-numeric: tabular-nums; }
+#fields .value button { height: auto; padding: 0; border: 0; background: none; color: var(--link); }
+#fields .value button:hover { text-decoration: underline; }
+#fields [aria-sort] button { font-weight: bold; }
+#fields.novalues .value { display: none; }
+#fields .undrawn { color: #777; }
+@media (max-width: 640px) { #fields .name, #fields .type { display: none; } }
+
+#options { gap: 10px 24px; }
+#options input { width: 84px; }
+#link { flex: 1 1 320px; max-width: 760px; min-width: 0; }
+</style>
+</head>
+<body>
+
+<form id="open" class="row">
+	<label>Munin page <input id="path" autocomplete="off" spellcheck="false" placeholder="munin/example.com/machine.example.com/netstat.html"></label>
+	<button>Open</button>
+</form>
+
+<p id="intro">Paste the address of a graph's page in Munin to choose which of its fields to draw.</p>
+
+<main id="main" hidden>
+	<h1 id="title"></h1>
+	<p><a id="source"></a></p>
+
+	<div id="ranges" class="row">
+		<div class="group" role="group" aria-label="Time range">
+			<button type="button" data-range="day">Day</button>
+			<button type="button" data-range="week">Week</button>
+			<button type="button" data-range="month">Month</button>
+			<button type="button" data-range="year">Year</button>
+		</div>
+		<label>From <input id="start" type="datetime-local"></label>
+		<label>To <input id="stop" type="datetime-local"></label>
+		<button type="button" id="zoomout">Zoom out</button>
+		<label>Sort by
+			<select id="sort">
+				<option value="">Munin’s order</option>
+				<option value="cur">Cur, highest first</option>
+				<option value="cur,asc">Cur, lowest first</option>
+				<option value="min">Min, highest first</option>
+				<option value="min,asc">Min, lowest first</option>
+				<option value="avg">Avg, highest first</option>
+				<option value="avg,asc">Avg, lowest first</option>
+				<option value="max">Max, highest first</option>
+				<option value="max,asc">Max, lowest first</option>
+			</select>
+		</label>
+		<label>Show
+			<select id="top">
+				<option value="">All fields</option>
+				<option value="5">Top 5</option>
+				<option value="10">Top 10</option>
+				<option value="20">Top 20</option>
+				<option value="50">Top 50</option>
+			</select>
+		</label>
+	</div>
+
+	<div id="stage"><img id="graph" alt="" draggable="false"><div id="band" hidden></div></div>
+	<p id="message" role="status"></p>
+
+	<h2>Fields</h2>
+	<p id="valuesnote" class="quiet" hidden></p>
+	<div class="scroll">
+		<table id="fields">
+			<thead><tr>
+				<th>Field</th>
+				<th></th>
+				<th class="value"><button type="button" data-sort="cur">Cur</button></th>
+				<th class="value"><button type="button" data-sort="min">Min</button></th>
+				<th class="value"><button type="button" data-sort="avg">Avg</button></th>
+				<th class="value"><button type="button" data-sort="max">Max</button></th>
+				<th class="name">Internal name</th>
+				<th class="type">Type</th>
+				<th>Info</th>
+			</tr></thead>
+			<tbody></tbody>
+		</table>
+	</div>
+	<p style="margin-top: 10px"><button type="button" id="all">Select all</button></p>
+
+	<h2>Drawing</h2>
+	<div id="options" class="row">
+		<label>Width <input id="size_x" type="number" min="100" max="4000"></label>
+		<label>Height <input id="size_y" type="number" min="50" max="4000"></label>
+		<label>Vertical axis
+			<select id="axis">
+				<option value="">As set by the plugin</option>
+				<option value="linear">Linear</option>
+				<option value="log">Logarithmic</option>
+			</select>
+		</label>
+		<label>Lowest value <input id="lower_limit" inputmode="decimal" placeholder="auto"></label>
+		<label>Highest value <input id="upper_limit" inputmode="decimal" placeholder="auto"></label>
+	</div>
+
+	<h2>Image address</h2>
+	<div class="row">
+		<input id="link" readonly aria-label="Image address">
+		<button type="button" id="copy">Copy</button>
+	</div>
+	<p id="linknote" class="quiet" style="margin-top: 6px"></p>
+</main>
+
+<script>
+'use strict';
+
+// Where the web server runs munin-cgi-fieldgraph
+const GRAPH_CGI = '/munin-cgi/munin-cgi-fieldgraph';
+
+// Munin's web root. This page lives in its static/ directory.
+const MUNIN_ROOT = new URL('../', location.href);
+
+// The time spans of Munin's own graphs, in seconds
+const SPANS = { day: 2000 * 60, week: 12000 * 60, month: 48000 * 60, year: 400 * 86400 };
+
+// rrdtool leaves this much room around the plot itself, in image pixels
+const PLOT_TOP = 28, PLOT_RIGHT = 30;
+
+const DEFAULTS = { size_x: '800', size_y: '400', axis: '', lower_limit: '', upper_limit: '', sort: '', top: '' };
+const OPTIONS = Object.keys(DEFAULTS);
+const STATISTICS = ['cur', 'min', 'avg', 'max'];
+
+const $ = id => document.getElementById(id);
+const now = () => Math.floor(Date.now() / 1000);
+
+let plugin = '';	// example.com/machine.example.com/netstat
+let fields = [];	// What the graph has: { name, label, type, info, numbers, texts, row }
+let chosen = null;	// Set of the names to draw, or null for all of them
+let range = 'day';	// A key of SPANS, or [start, stop]
+let drawn = null;	// Set of the names in the image on screen, or null for all chosen ones
+let shown = null;	// { start, stop, width, height } of the plot on screen
+let request = null;	// AbortController of the image being loaded
+let valuesOf = '';	// Which graph and period the values in the field table are of
+
+
+// ---- Opening a Munin page
+
+// Accepts the address of a Munin page, whole or in part, or of its dynazoom page
+function pluginFromAddress(text) {
+	const url = new URL(text.trim(), location.origin);
+	if (url.origin !== location.origin) throw new Error('That page is on another server. This one can only read ' + location.origin + '.');
+	if (url.searchParams.has('plugin_name')) return url.searchParams.get('plugin_name');
+	const path = decodeURIComponent(url.pathname), root = decodeURIComponent(MUNIN_ROOT.pathname);
+	return (path.startsWith(root) ? path.slice(root.length) : path.slice(1)).replace(/\.html$/, '');
+}
+
+const encodePath = path => path.split('/').map(encodeURIComponent).join('/');
+const pageAddress = () => new URL(encodePath(plugin) + '.html', MUNIN_ROOT);
+
+// Munin passes on plugin texts as they are, whether UTF-8 or Latin-1
+function decode(bytes) {
+	try { return new TextDecoder('utf-8', { fatal: true }).decode(bytes); }
+	catch (e) { return new TextDecoder('iso-8859-1').decode(bytes); }
+}
+
+async function openPlugin() {
+	fields = [];
+	drawn = null;
+	valuesOf = '';
+	const address = pageAddress();
+	const response = await fetch(address);
+	if (!response.ok) throw new Error('Munin has no page at ' + address.pathname + ' (error ' + response.status + ').');
+
+	const page = new DOMParser().parseFromString(decode(await response.arrayBuffer()), 'text/html');
+	const text = node => node ? node.textContent.trim() : '';
+	for (const cell of page.querySelectorAll('#legend td.internal')) {
+		const row = cell.parentNode;
+		fields.push({
+			name: text(cell),
+			label: text(row.querySelector('td.field')),
+			type: text(row.querySelector('td.type')),
+			info: text(row.lastElementChild)
+		});
+	}
+	if (!fields.length) throw new Error(address.pathname + ' has no field table. Open the page of a single graph, like netstat.html.');
+
+	$('title').textContent = plugin.split('/').pop();
+	$('source').textContent = plugin;
+	$('source').href = address;
+}
+
+
+// ---- State in this page's own address. The names are those of dynazoom.html,
+//      so a dynazoom address works here with only the file name changed.
+
+function readAddress() {
+	const q = new URLSearchParams(location.search);
+	plugin = q.get('plugin_name') || '';
+	chosen = q.get('fields') ? new Set(q.get('fields').split(',')) : null;
+	const start = parseInt(q.get('start_epoch')), stop = parseInt(q.get('stop_epoch'));
+	range = start < stop ? [start, stop] : Object.keys(SPANS).includes(q.get('range')) ? q.get('range') : 'day';
+	for (const key of OPTIONS) {
+		$(key).value = q.get(key) || DEFAULTS[key];
+		if ($(key).selectedIndex < 0) $(key).value = '';	// No such option
+	}
+	if ($('top').value && !$('sort').value) $('sort').value = 'max';
+}
+
+function writeAddress(newEntry) {
+	const q = ['plugin_name=' + encodePath(plugin)];
+	if (chosen) q.push('fields=' + chosenNames().map(encodeURIComponent).join(','));
+	if (Array.isArray(range)) q.push('start_epoch=' + range[0], 'stop_epoch=' + range[1]);
+	else q.push('range=' + range);
+	for (const key of OPTIONS) if ($(key).value !== DEFAULTS[key]) q.push(key + '=' + encodeURIComponent($(key).value).replace('%2C', ','));
+	history[newEntry ? 'pushState' : 'replaceState'](null, '', '?' + q.join('&'));
+}
+
+const chosenNames = () => chosen ? [...chosen] : fields.map(f => f.name);
+
+
+// ---- Drawing
+
+function graphAddress(q) {
+	const scale = Array.isArray(range) ? 'pinpoint=' + range.join(',') : range;
+	return new URL(GRAPH_CGI + '/' + encodePath(plugin) + '-' + scale + '.png?' + q.join('&'), location.origin).href;
+}
+
+function imageAddress() {
+	const q = [];
+	if (chosen) q.push('fields=' + chosenNames().join(','));
+	for (const key of OPTIONS) if ($(key).value.trim() !== '') q.push(key + '=' + $(key).value.trim());
+	return graphAddress(q);
+}
+
+function checkOptions() {
+	const low = $('lower_limit').value.trim(), high = $('upper_limit').value.trim();
+	if (!chosenNames().length) return 'Select at least one field.';
+	for (const key of ['size_x', 'size_y']) if (!$(key).value || !$(key).checkValidity()) return 'Width and height must be whole numbers between ' + $(key).min + ' and ' + $(key).max + ' pixels.';
+	for (const limit of [low, high]) if (limit !== '' && !/^-?\d*\.?\d+(e-?\d+)?$/i.test(limit)) return 'The lowest and highest value must be plain numbers, like 0.5 or 1500.';
+	if (low !== '' && high !== '' && +low >= +high) return 'The lowest value must be below the highest.';
+	if ($('axis').value === 'log' && low !== '' && +low <= 0) return 'A logarithmic axis needs a lowest value above 0.';
+	return '';
+}
+
+async function draw(newEntry) {
+	if (request) request.abort();
+	request = null;
+	showControls();
+	const problem = checkOptions();
+	if (problem) { $('stage').classList.remove('loading'); return say(problem, true); }
+	writeAddress(newEntry);
+	loadValues();
+
+	const address = imageAddress();
+	$('link').value = address;
+	$('linknote').textContent = Array.isArray(range)
+		? 'Always shows this same period.'
+		: 'Always shows the latest ' + range + ($('top').value ? ' and picks its top ' + $('top').value + ' again each time' : '') + ', so it can be embedded in another page.';
+
+	const span = Array.isArray(range) ? range : [now() - SPANS[range], now()], size = [$('size_x').value, $('size_y').value];
+	const top = $('top').value;
+	const current = request = new AbortController();
+	$('stage').classList.add('loading');
+	try {
+		const response = await fetch(address, { signal: current.signal, cache: 'no-store' });
+		if (!response.ok) throw new Error(await explain(response));
+		const type = response.headers.get('Content-Type') || '';
+		if (!type.startsWith('image/')) throw new Error('The server did not return an image. ' + CHECK_CGI);
+		const blob = await response.blob();
+		if (current !== request) return;
+
+		const old = $('graph').src;
+		$('graph').src = URL.createObjectURL(blob);
+		const names = response.headers.get('X-Munin-Fields');
+		drawn = top && names ? new Set(names.split(',')) : null;
+		showFields();
+		$('graph').alt = $('title').textContent + ', showing ' + (drawn ? [...drawn] : chosenNames()).join(', ');
+		if (old) URL.revokeObjectURL(old);
+		await $('graph').decode();
+		shown = { start: span[0], stop: span[1], width: +size[0], height: +size[1] };
+		if (top && !names) say('Showing the top ' + top + ' needs the current version of munin-cgi-fieldgraph on the server.', true);
+		else sayWhatIsShown();
+	} catch (error) {
+		if (error.name === 'AbortError') return;
+		say(error.message, true);
+	} finally {
+		if (current === request) $('stage').classList.remove('loading');
+	}
+}
+
+const CHECK_CGI = 'Check that munin-cgi-fieldgraph is installed and that ' + GRAPH_CGI + ' runs it.';
+
+async function explain(response) {
+	// Munin answers an unknown graph or field with an empty "image"
+	const fromMunin = response.headers.has('X-Munin-Pid');
+	if (response.status === 404 && fromMunin) return 'Munin has no such graph or fields, or the image is larger than it allows.';
+	if (response.status === 404) return 'The graph script was not found. ' + CHECK_CGI;
+	if (response.status === 403) return 'The server refused access to the graph script. Check the access rules for ' + GRAPH_CGI + '.';
+	if (response.status === 414) return 'The address is too long for the server with this many fields. Select fewer fields, or all of them.';
+	return 'Munin could not draw this graph (error ' + response.status + '). The reason is in munin-cgi-graph.log on the server.';
+}
+
+// Gets the cur, min, avg and max of every field, as in the legend of the graph
+async function loadValues() {
+	const address = graphAddress(['size_x=' + $('size_x').value, 'values=1']);
+	const wanted = address + ' ' + Math.floor(now() / 300);	// Munin updates every 5 minutes
+	if (wanted === valuesOf) return;
+	valuesOf = wanted;
+
+	let list = null, problem = '';
+	try {
+		const response = await fetch(address, { cache: 'no-store' });
+		if (!response.ok) problem = 'The values of the fields could not be read (error ' + response.status + ').';
+		else if (response.headers.get('Content-Type') !== 'application/json') problem = 'Values and sorting need the current version of munin-cgi-fieldgraph on the server.';
+		else list = (await response.json()).fields;
+	} catch (error) {
+		problem = 'The values of the fields could not be read.';
+	}
+	if (wanted !== valuesOf) return;	// Another graph or period was chosen meanwhile
+
+	for (const { name, numbers, texts, mirrored } of list || []) {
+		let field = fields.find(f => f.name === name);
+		// Munin leaves the lower half of a mirrored graph out of its field table,
+		// for example "down" on network traffic
+		if (!field && mirrored) fields.push(field = { name, label: '', type: '', info: 'Mirrored below the axis. Not listed on Munin\u2019s page.' });
+		if (field) Object.assign(field, { numbers, texts });
+	}
+	$('valuesnote').textContent = problem;
+	$('valuesnote').hidden = !problem;
+	$('fields').classList.toggle('novalues', !list);
+	$('sort').disabled = $('top').disabled = !list;
+	showControls();
+}
+
+function sayWhatIsShown() {
+	const hint = 'Drag across the graph to zoom in.';
+	if (!drawn || drawn.size >= chosenNames().length) return say(hint);
+	const [statistic, ascending] = $('sort').value.split(',');
+	say('Showing the ' + $('top').value + ' fields with the ' + (ascending ? 'lowest ' : 'highest ') + statistic[0].toUpperCase() + statistic.slice(1) + '. ' + hint);
+}
+
+function say(text, isError) {
+	$('message').textContent = text;
+	$('message').classList.toggle('error', !!isError);
+}
+
+
+// ---- Controls
+
+function showControls() {
+	for (const button of document.querySelectorAll('[data-range]')) button.setAttribute('aria-pressed', button.dataset.range === range);
+	const [start, stop] = Array.isArray(range) ? range : [now() - SPANS[range], now()];
+	$('start').value = toInput(start);
+	$('stop').value = toInput(stop);
+	const [statistic, ascending] = $('sort').value.split(',');
+	for (const button of document.querySelectorAll('[data-sort]')) {
+		const active = button.dataset.sort === statistic, name = button.dataset.sort;
+		button.textContent = name[0].toUpperCase() + name.slice(1) + (active ? ascending ? ' \u25b2' : ' \u25bc' : '');
+		if (active) button.parentNode.setAttribute('aria-sort', ascending ? 'ascending' : 'descending');
+		else button.parentNode.removeAttribute('aria-sort');
+	}
+	showFields();
+}
+
+// The fields in the order of the legend
+function sortedFields() {
+	const [statistic, ascending] = $('sort').value.split(',');
+	const index = STATISTICS.indexOf(statistic);
+	if (index < 0) return fields;
+	const known = f => f.numbers && f.numbers[index] !== null;	// Unknown values go last
+	return [...fields].sort((a, b) => known(b) - known(a) || known(a) && (ascending ? 1 : -1) * (a.numbers[index] - b.numbers[index]));
+}
+
+// datetime-local wants local time without a zone
+const toInput = epoch => new Date((epoch - new Date(epoch * 1000).getTimezoneOffset() * 60) * 1000).toISOString().slice(0, 16);
+const fromInput = value => Math.floor(new Date(value).getTime() / 1000);
+
+function showFields() {
+	const body = document.querySelector('#fields tbody'), focused = document.activeElement;
+	for (const field of fields) {
+		if (!field.row) field.row = makeRow(field);
+		field.row.querySelector('input').checked = !chosen || chosen.has(field.name);
+		field.row.classList.toggle('undrawn', !!drawn && !drawn.has(field.name));
+		field.row.querySelectorAll('.value').forEach((cell, i) => { cell.textContent = field.texts ? field.texts[i] : ''; });
+	}
+	const rows = sortedFields().map(f => f.row);
+	if (rows.length === body.rows.length && rows.every((row, i) => row === body.rows[i])) return;
+	body.replaceChildren(...rows);
+	if (body.contains(focused)) focused.focus({ preventScroll: true });	// Moving a row drops its focus
+}
+
+function makeRow(field) {
+	const row = document.createElement('tr'), title = field.label || field.name;
+	const box = Object.assign(document.createElement('input'), { type: 'checkbox', value: field.name });
+	const label = document.createElement('label');
+	label.append(box, title);
+	row.insertCell().append(label);
+	const only = Object.assign(document.createElement('button'), { type: 'button', textContent: 'Only this' });
+	only.setAttribute('aria-label', 'Only ' + title);
+	row.insertCell().append(only);
+	for (const _ of STATISTICS) row.insertCell().className = 'value';
+	for (const key of ['name', 'type', 'info']) Object.assign(row.insertCell(), { className: key, textContent: field[key] });
+
+	box.onchange = () => {
+		const names = new Set(chosenNames());
+		box.checked ? names.add(field.name) : names.delete(field.name);
+		chosen = names.size === fields.length ? null : names;
+		draw();
+	};
+	only.onclick = () => { chosen = new Set([field.name]); draw(); };
+	return row;
+}
+
+// Highest first, then lowest first, then back to Munin's order. A top 10 needs
+// an order, so then it only goes back and forth.
+for (const button of document.querySelectorAll('[data-sort]')) button.onclick = () => {
+	const name = button.dataset.sort;
+	$('sort').value = { [name]: name + ',asc', [name + ',asc']: $('top').value ? name : '' }[$('sort').value] ?? name;
+	draw();
+};
+
+for (const button of document.querySelectorAll('[data-range]')) button.onclick = () => { range = button.dataset.range; draw(true); };
+
+$('start').onchange = $('stop').onchange = () => {
+	const start = fromInput($('start').value), stop = fromInput($('stop').value);
+	if (!(start < stop)) return say('\u201cFrom\u201d must be before \u201cTo\u201d.', true);
+	range = [start, stop];
+	draw(true);
+};
+
+$('zoomout').onclick = () => {
+	const [start, stop] = Array.isArray(range) ? range : [now() - SPANS[range], now()];
+	const half = Math.round((stop - start) / 2);
+	const end = Math.max(stop, Math.min(stop + half, now()));
+	range = [end - 4 * half, end];
+	draw(true);
+};
+
+$('all').onclick = () => { chosen = null; draw(); };
+for (const key of OPTIONS) $(key).onchange = () => {
+	if (key === 'top' && $('top').value && !$('sort').value) $('sort').value = 'max';
+	if (key === 'sort' && !$('sort').value) $('top').value = '';
+	draw();
+};
+
+$('link').onfocus = () => $('link').select();
+$('copy').onclick = async () => {
+	// The clipboard API only exists on https and localhost
+	$('link').select();
+	try {
+		if (navigator.clipboard) await navigator.clipboard.writeText($('link').value);
+		else if (!document.execCommand('copy')) throw 0;
+		$('copy').textContent = 'Copied';
+	} catch (e) {
+		$('copy').textContent = 'Press Ctrl+C';
+	}
+	setTimeout(() => { $('copy').textContent = 'Copy'; }, 2000);
+};
+
+
+// ---- Zooming by dragging
+
+let drag = null;	// { from, to } in screen pixels from the image's left edge
+
+// The plot's position on screen, allowing for an image scaled down to fit
+function plotArea() {
+	const image = $('graph'), ratio = image.clientWidth / image.naturalWidth;
+	const width = shown.width * ratio;
+	return { left: image.clientWidth - PLOT_RIGHT * ratio - width, width, top: PLOT_TOP * ratio, height: shown.height * ratio };
+}
+
+function dragPosition(event) {
+	const plot = plotArea(), x = event.clientX - $('graph').getBoundingClientRect().left;
+	return Math.min(Math.max(x, plot.left), plot.left + plot.width);
+}
+
+function dragSpan() {
+	const plot = plotArea();
+	return [drag.from, drag.to].sort((a, b) => a - b)
+		.map(x => Math.round(shown.start + (x - plot.left) / plot.width * (shown.stop - shown.start)));
+}
+
+function endDrag() {
+	drag = null;
+	$('band').hidden = true;
+}
+
+$('graph').onpointerdown = event => {
+	if (event.button !== 0 || !shown || $('stage').classList.contains('loading')) return;
+	event.preventDefault();
+	$('graph').setPointerCapture(event.pointerId);
+	const x = dragPosition(event);
+	drag = { from: x, to: x };
+};
+
+$('graph').onpointermove = event => {
+	if (!drag) return;
+	drag.to = dragPosition(event);
+	const plot = plotArea();
+	Object.assign($('band').style, {
+		left: Math.min(drag.from, drag.to) + 'px', width: Math.abs(drag.to - drag.from) + 'px',
+		top: plot.top + 'px', height: plot.height + 'px'
+	});
+	$('band').hidden = false;
+	const format = new Intl.DateTimeFormat(undefined, { dateStyle: 'medium', timeStyle: 'short' });
+	say('Zoom to ' + dragSpan().map(t => format.format(t * 1000)).join(' until '));
+};
+
+$('graph').onpointerup = () => {
+	if (!drag) return;
+	const wide = Math.abs(drag.to - drag.from) >= 5, [start, stop] = dragSpan();
+	endDrag();
+	if (!wide) return sayWhatIsShown();
+	// Munin has one value per 5 minutes, so less than 20 minutes shows nothing useful
+	const middle = (start + stop) / 2, half = Math.max((stop - start) / 2, 600);
+	range = [Math.round(middle - half), Math.round(middle + half)];
+	draw(true);
+};
+
+$('graph').onpointercancel = endDrag;
+onkeydown = event => { if (event.key === 'Escape' && drag) { endDrag(); sayWhatIsShown(); } };
+
+
+// ---- Start
+
+async function load() {
+	const intro = $('intro');
+	$('main').hidden = true;
+	intro.hidden = false;
+	intro.style.color = '';
+	if (!plugin) return;
+
+	$('path').value = decodeURIComponent(pageAddress().pathname);
+	intro.textContent = 'Opening\u2026';
+	try {
+		await openPlugin();
+	} catch (error) {
+		intro.textContent = error.message;
+		intro.style.color = 'var(--error)';
+		return;
+	}
+	document.title = $('title').textContent + ' (' + plugin + ')';
+	intro.hidden = true;
+	$('main').hidden = false;
+	draw();
+}
+
+$('open').onsubmit = event => {
+	event.preventDefault();
+	try {
+		const next = pluginFromAddress($('path').value);
+		if (next !== plugin) chosen = null;
+		plugin = next;
+		history.pushState(null, '', '?plugin_name=' + encodePath(plugin));
+		load();
+	} catch (error) {
+		$('main').hidden = true;
+		$('intro').hidden = false;
+		$('intro').textContent = error instanceof TypeError ? 'That is not an address.' : error.message;
+		$('intro').style.color = 'var(--error)';
+	}
+};
+
+onpopstate = () => {
+	const before = plugin;
+	readAddress();
+	plugin === before && fields.length ? draw() : load();
+};
+
+readAddress();
+if (!plugin && document.referrer.startsWith(MUNIN_ROOT.href) && !document.referrer.startsWith(MUNIN_ROOT.href + 'static/')) {
+	plugin = pluginFromAddress(document.referrer);	// Came here from a link on a Munin page
+}
+load();
+</script>
+</body>
+</html>

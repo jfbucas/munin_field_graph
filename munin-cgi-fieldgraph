@@ -1,0 +1,411 @@
+#!/usr/bin/perl -T
+#
+# munin-cgi-fieldgraph - munin-cgi-graph with a choice of fields and their order
+#
+# Takes the same URLs as munin-cgi-graph, plus these query parameters:
+#
+#   fields=a,b,c        draw only these fields (internal names)
+#   sort=max            sort the legend by cur, min, avg or max, highest first
+#   sort=max,asc        the same, lowest first
+#   top=10              draw only the first 10 in that order (of max, without sort)
+#   axis=linear|log     override the plugin's choice of vertical axis
+#   values=1            reply with the legend's values as JSON, without a graph
+#
+#   /munin-cgi/munin-cgi-fieldgraph/example.com/host.example.com/netstat-day.png?fields=established
+#
+# This is a wrapper, not a copy. It loads the installed munin-cgi-graph and
+# hands it a trimmed description of the service just before the graph is drawn.
+# To sort, it rearranges the legend rows on their way from Munin to rrdtool.
+# Parameter checking, size limits, rrdcached and the drawing itself are Munin's.
+#
+# Written for Munin 2.0.x.
+
+use strict;
+use warnings;
+
+# Munin names its log file after $0 when it loads. Share munin-cgi-graph.log, as
+# the web server cannot create new files in /var/log/munin on Debian.
+BEGIN { $0 = 'munin-cgi-graph' }
+
+use CGI::Fast;
+use Digest::MD5 qw(md5_hex);
+use JSON::PP ();
+use Scalar::Util qw(weaken);
+
+use Munin::Common::Defaults;
+use Munin::Master::GraphOld ();
+use Munin::Master::Utils;
+
+my $MUNIN_CGI_GRAPH = "$Munin::Common::Defaults::MUNIN_CGIDIR/munin-cgi-graph";
+
+my @STATISTICS = qw(cur min avg max);
+
+my $process_service = \&Munin::Master::GraphOld::process_service;
+my $rrd_graph       = \&RRDs::graph;
+my $new_request     = \&CGI::Fast::new;
+my $reply;                      # For values=1: what to reply, as a Perl structure
+
+{
+    no warnings 'redefine';
+    *Munin::Master::GraphOld::process_service = \&process_chosen_fields;
+    *CGI::Fast::new                           = \&next_request;
+}
+
+do $MUNIN_CGI_GRAPH;    # Runs the request loop, and exits when it is done
+die "Cannot run $MUNIN_CGI_GRAPH: " . ($@ || $!) . "\n";
+
+
+sub next_request {
+    my $request = $new_request->(@_);
+
+    # Munin puts the query string in the name of its temporary file. A long list
+    # of fields would exceed the 255 characters a file name can have, so replace
+    # it with a digest once CGI.pm has parsed it. The process id keeps identical
+    # requests at the same moment from deleting each other's file. A query string
+    # with characters that Munin refuses is left alone, for Munin to refuse.
+    if ($request and ($ENV{QUERY_STRING} // '') =~ m{^[a-zA-Z0-9_/.,=&:-]+$}) {
+        $ENV{QUERY_STRING} = md5_hex("$$ $ENV{QUERY_STRING}");
+    }
+
+    # By the first request munin-cgi-graph is compiled, and this can be replaced
+    our $draw_or_complain;
+    if (!$draw_or_complain) {
+        no warnings 'redefine';
+        $draw_or_complain = \&main::draw_graph_or_complain;
+        *main::draw_graph_or_complain = sub {
+            return $draw_or_complain->(@_) if !CGI::param('values');
+            $reply = undef;
+            main::draw_graph(@_);    # Ends up in process_chosen_fields
+            die "No values for this graph\n" if !$reply;
+            print "Status: 200\r\nContent-Type: application/json\r\n\r\n",
+                JSON::PP->new->canonical->encode($reply);
+            return 0;                # Tells Munin that the reply has been sent
+        };
+    }
+    return $request;
+}
+
+
+# Takes the place of Munin's process_service, which draws the graph of a service
+sub process_chosen_fields {
+    my ($original) = @_;
+    my @wanted = split /,/, CGI::param('fields') // '';
+
+    if (CGI::param('values')) {
+        $reply = list_values($original);
+        return;
+    }
+
+    my ($top) = (CGI::param('top') // '') =~ /^([1-9]\d{0,3})$/;
+    my ($statistic, $ascending) = (CGI::param('sort') // '') =~ /^(cur|min|avg|max)(,asc)?$/;
+    $statistic = 'max' if $top and !$statistic;
+    if (!$statistic) {
+        return $process_service->(trim_service($original, @wanted));
+    }
+    my $direction = $ascending ? 1 : -1;
+
+    if ($top) {
+        @wanted = top_fields($original, \@wanted, $top, $statistic, $direction);
+
+        # Tell the page which ones. Web servers limit a header to about 8000 bytes.
+        my $list = join ',', grep { /^\w+$/ } @wanted;
+        print "X-Munin-Fields: $list\r\n" if length $list < 8000;
+    }
+
+    my $trial = trim_service($original, @wanted);
+    my @rows  = sort_rows(measure_rows($trial), $statistic, $direction);
+
+    # Munin gives out its colours by position. Do so for the new positions, or
+    # neighbours at the top of a long legend could end up with the same colour.
+    my $service = trim_service($original, @wanted);
+    my %position;
+    $position{ $rows[$_]{rrdname} } = $_ for 0 .. $#rows;
+    for my $name (field_names($service)) {
+        my $position = $position{ rrdname($trial, $name) } // next;
+        next if munin_get($service->{$name}, 'colour');
+        munin_set_var_loc($service, [$name, 'colour'], "COLOUR$position");
+    }
+
+    no warnings 'redefine';
+    local *RRDs::graph = sub { $rrd_graph->(arrange_rows(\@rows, @_)) };
+    return $process_service->($service);
+}
+
+
+# ---- The legend's rows, in the arguments that Munin passes to rrdtool
+#
+# A row is the element that draws the field (LINE1, AREA or STACK), directly
+# followed by the GPRINTs of its values. Everything the elements refer to (DEF
+# and CDEF) keeps its place, since the calculations of a field can depend on it.
+
+# Splits the arguments into those before the rows, the rows, and those after
+sub split_rows {
+    my (@before, @rows, @after);
+    for my $argument (@_) {
+        if ($argument =~ /^(LINE[\d.]*|AREA|STACK):g([^#:]+)#[^:]+:/ and $2 ne 'postotal') {
+            push @before, @after;    # Only calculations stand between two rows
+            @after = ();
+            push @rows, { draw => $1, rrdname => $2, arguments => [$argument] };
+        }
+        elsif (@rows and !@after and $argument =~ /^GPRINT:/) {
+            push @{ $rows[-1]{arguments} }, $argument;
+        }
+        else {
+            push @after, $argument;
+        }
+    }
+    return (\@before, \@rows, \@after);
+}
+
+# Has Munin prepare the graph, and rrdtool calculate the values in its legend
+# instead of drawing it. Returns the rows, with their values.
+sub measure_rows {
+    my ($service) = @_;
+
+    my @arguments;
+    {
+        no warnings 'redefine';
+        local *RRDs::graph = sub { @arguments = @_; die "prepared\n" };
+        eval { $process_service->($service); 1 } or $@ eq "prepared\n" or die $@;
+    }
+    my (undef, $rows) = split_rows(@arguments);
+
+    # Each value twice: as a plain number, and in the format of the legend
+    my (@prints, @targets);
+    my %index = (LAST => 0, MIN => 1, AVERAGE => 2, MAX => 3);
+    for my $row (@$rows) {
+        for (@{ $row->{arguments} }) {
+            my ($variable, $name, $function, $format) = /^GPRINT:([ciga]([^:]+)):(\w+):(.*)$/s or next;
+            next if !defined $index{$function};
+            $format =~ s{/?\\[a-z]$}{};
+            push @prints, "PRINT:$variable:$function:%.10le", "PRINT:$variable:$function:$format";
+            push @targets, [ $row->{values}{$name} ||= [], $index{$function} ];
+        }
+    }
+    return $rows if !@prints;
+
+    my (undef, @kept) = grep {
+        !/^(?:LINE[\d.]*|AREA|STACK|TICK|HRULE|VRULE|COMMENT|TEXTALIGN|G?PRINT):/
+    } @arguments;
+    my ($printed) = $rrd_graph->('-', @kept, @prints);
+    my $error = RRDs::error();
+    die "Cannot calculate the values: $error\n" if $error;
+
+    for my $target (@targets) {
+        my ($values, $index) = @$target;
+        my ($number, $text) = splice @$printed, 0, 2;
+        $text =~ s/^\s+|\s+$//g;
+        $values->[$index] = $number =~ /^-?\d[\d.]*e[-+]\d+$/i
+            ? { number => 0 + $number, text => $text }
+            : { number => undef,       text => 'nan' };
+    }
+    return $rows;
+}
+
+# The value of a statistic in a row, undefined if it is unknown
+sub row_value {
+    my ($row, $statistic) = @_;
+    my ($index) = grep { $STATISTICS[$_] eq $statistic } 0 .. $#STATISTICS;
+    my $value = $row->{values}{ $row->{rrdname} }[$index];
+    return $value ? $value->{number} : undef;
+}
+
+# For sort. Unknown values go last, whichever the direction.
+sub compare_values {
+    my ($x, $y, $direction) = @_;
+    return defined $y <=> defined $x if !defined $x or !defined $y;
+    return $direction * ($x <=> $y);
+}
+
+# Sorts rows on a statistic. A STACK is drawn on top of the row before it, so
+# stacked rows are sorted among themselves and stay together.
+sub sort_rows {
+    my ($rows, $statistic, $direction) = @_;
+
+    my @stacks;
+    for my $row (@$rows) {
+        $row->{key} = row_value($row, $statistic);
+        push @stacks, [] if !@stacks or $row->{draw} ne 'STACK';
+        push @{ $stacks[-1] }, $row;
+    }
+    for my $stack (@stacks) {
+        my $base = $stack->[0]{draw};
+        @$stack = sort { compare_values($a->{key}, $b->{key}, $direction) } @$stack;
+        $_->{draw} = 'STACK' for @$stack;
+        $stack->[0]{draw} = $base;
+    }
+    return map { @$_ } sort { compare_values($a->[0]{key}, $b->[0]{key}, $direction) } @stacks;
+}
+
+# The names of the first so many of the wanted fields, ranked on a statistic
+sub top_fields {
+    my ($original, $wanted, $top, $statistic, $direction) = @_;
+
+    my $service = trim_service($original, @$wanted);
+    my $rows    = measure_rows($service);
+    my %name    = map { rrdname($service, $_) => $_ } field_names($service);
+
+    my @names = grep { defined }
+                map  { $name{ $_->{rrdname} } }
+                sort { compare_values(row_value($a, $statistic), row_value($b, $statistic), $direction) }
+                @$rows;
+    return @$wanted if !@names;
+    splice @names, $top if @names > $top;
+
+    # A mirrored pair is one row, so it counts as one
+    my @mirrored = grep { defined } map { $service->{$_}{negative} } @names;
+    return (@names, @mirrored);
+}
+
+# Puts the rows in rrdtool's arguments in the order of the sorted ones
+sub arrange_rows {
+    my ($sorted, @arguments) = @_;
+    my ($before, $rows, $after) = split_rows(@arguments);
+
+    my %row = map { $_->{rrdname} => $_->{arguments} } @$rows;
+    my @arranged;
+    for my $wanted (@$sorted) {
+        my $row = $row{ $wanted->{rrdname} } or next;
+        $row->[0] =~ s/^[^:]+/$wanted->{draw}/;
+        push @arranged, @$row;
+    }
+    return (@$before, @arranged, @$after);
+}
+
+# The values of all fields in the graph, for the page to list
+sub list_values {
+    my ($original) = @_;
+
+    # Fields that Munin mirrors below the axis of another one, like the incoming
+    # half of a traffic graph. Its HTML pages leave these out.
+    my %mirrored = map  { $_ => 1 }
+                   grep { defined and ref($original->{$_}) eq 'HASH' }
+                   map  { $original->{$_} ? $original->{$_}{negative} : undef }
+                   field_names($original);
+    my @names = grep { $mirrored{$_} or munin_draw_field($original->{$_}) } field_names($original);
+
+    my $service = trim_service($original, @names);
+    my %values  = map { %{ $_->{values} || {} } } @{ measure_rows($service) };
+
+    my @fields;
+    for my $name (@names) {
+        my $values = $values{ rrdname($service, $name) } || [];
+        push @fields, {
+            name    => $name,
+            numbers => [ map { $_ ? $_->{number} : undef } @$values[0 .. 3] ],
+            texts   => [ map { $_ ? $_->{text} : '' } @$values[0 .. 3] ],
+            $mirrored{$name} ? (mirrored => JSON::PP::true()) : (),
+        };
+    }
+    return { statistics => \@STATISTICS, fields => \@fields };
+}
+
+
+# ---- The service, as Munin's configuration describes it
+
+# The name rrdtool knows a field by, once Munin has prepared the graph
+sub rrdname {
+    my ($service, $name) = @_;
+    my $field = $service->{$name} || {};
+    return Munin::Master::GraphOld::orig_to_cdef($service, $field->{realname} // $name);
+}
+
+sub field_names {
+    my ($service) = @_;
+
+    # The field order also names the fields of nested graphs, which are not ours
+    my @names;
+    for my $entry (@{ munin_get_field_order($service) }) {
+        my ($name, $source) = $entry =~ /^-?([^=]+)(=.+)?$/ or next;
+        push @names, $name if $source or ref($service->{$name}) eq 'HASH';
+    }
+    return @names;
+}
+
+# Returns a copy of the service that has only the wanted fields visible, or all of
+# them if none are named. It has to be a copy: under FastCGI the configuration outlives the request.
+sub trim_service {
+    my ($original, @wanted) = @_;
+
+    my $service = { %$original };
+    for my $key (keys %$service) {
+        next if $key =~ /^#%#/ or ref($service->{$key}) ne 'HASH';
+        $service->{$key} = { %{ $service->{$key} }, '#%#parent' => $service };
+        weaken($service->{$key}{'#%#parent'});
+    }
+
+    my @names = field_names($service);
+
+    my $axis = CGI::param('axis') // '';
+    if ($axis eq 'linear' or $axis eq 'log') {
+        my $args = munin_get($service, 'graph_args', '');
+        $args =~ s/(?<!\S)(?:--logarithmic|-o)(?!\S)//g;
+        if ($axis eq 'log') {
+            # rrdtool refuses a logarithmic axis that starts at zero or below
+            $args =~ s/(?<!\S)(?:--lower-limit|-l)(?:\s+|=)(?:-\S+|0+(?:\.0*)?)(?!\S)//g;
+            $args .= ' --logarithmic';
+        }
+        $args =~ s/^\s+|\s+$//g;
+        $service->{graph_args} = $args;
+    }
+
+    return $service if !@wanted;
+    my %wanted = map { $_ => 1 } @wanted;
+
+    # munin-cgi-graph turns this message into a 404
+    die "Could not find FQN: none of the requested fields exist\n"
+        if !grep { $wanted{$_} } @names;
+
+    my $stack_base    = 'LINE1';    # How the field at the bottom of the stack is drawn
+    my $stack_started = 0;          # Is a wanted field of this stack drawn already?
+    my $autostacking  = 0;
+    my $hidden        = 0;
+
+    for my $name (@names) {
+        my $field   = $service->{$name} || {};
+        my $visible = munin_draw_field($field);
+        my $draw    = munin_get($field, 'draw', 'LINE1');
+
+        # Same reading of AREASTACK and LINESTACK as Munin has
+        $draw = $autostacking++ ? 'STACK' : "$1$2" if $draw =~ /^(AREA|LINE)STACK(.*)$/;
+
+        if ($visible and $draw ne 'STACK') {
+            $stack_base    = $draw;
+            $stack_started = 0;
+        }
+
+        if ($wanted{$name}) {
+            # The lowest wanted field takes over as the bottom of the stack
+            $draw = $stack_base if $draw eq 'STACK' and !$stack_started;
+            $stack_started = 1 if $visible;
+
+            munin_set_var_loc($service, [$name, 'draw'],  $draw);
+            munin_set_var_loc($service, [$name, 'graph'], 'yes');
+        }
+        else {
+            # Hidden rather than removed, as other fields may be computed from it
+            munin_set_var_loc($service, [$name, 'graph'], 'no');
+            munin_set_var_loc($service, [$name, 'draw'],  'LINE1');
+            if (delete $field->{stack}) {
+                munin_set_var_loc($service, [$name, 'process'], '0');
+            }
+            $hidden++ if $visible;
+        }
+    }
+
+    # Keep a mirrored pair together only if both halves are wanted
+    for my $name (grep { $wanted{$_} } @names) {
+        my $mirrored = $service->{$name}{negative} or next;
+        if ($wanted{$mirrored}) {
+            munin_set_var_loc($service, [$mirrored, 'graph'], 'no');
+        }
+        else {
+            delete $service->{$name}{negative};
+        }
+    }
+
+    # A total of some of the fields would be misleading
+    delete $service->{graph_total} if $hidden;
+
+    return $service;
+}
